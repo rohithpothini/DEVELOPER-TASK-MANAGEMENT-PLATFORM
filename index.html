@@ -1,0 +1,211 @@
+package com.devtask.service;
+
+import com.devtask.concurrency.NotificationTask;
+import com.devtask.concurrency.TaskExecutorManager;
+import com.devtask.exception.ResourceNotFoundException;
+import com.devtask.exception.UnauthorizedActionException;
+import com.devtask.exception.ValidationException;
+import com.devtask.model.Assignment;
+import com.devtask.model.Task;
+import com.devtask.model.TaskStatus;
+import com.devtask.repository.AssignmentRepository;
+import com.devtask.repository.ProjectRepository;
+import com.devtask.repository.TaskRepository;
+import com.devtask.repository.UserRepository;
+import com.devtask.util.AppLogger;
+import com.devtask.util.ValidationUtil;
+
+import java.util.List;
+
+/**
+ * Service layer for task management. This is the class that demonstrates
+ * the project's two most important requirements:
+ *
+ *   1. Task workflow validation rules (status transitions, assignment
+ *      permissions, empty-value blocking).
+ *   2. Basic concurrency: after the task is saved on the MAIN thread, a
+ *      background job (NotificationTask) is submitted to a fixed
+ *      ExecutorService thread pool to generate the notification + activity
+ *      log, so the caller is never blocked waiting on "side effect" work.
+ */
+public class TaskService {
+
+    private final TaskRepository taskRepository;
+    private final ProjectRepository projectRepository;
+    private final UserRepository userRepository;
+    private final AssignmentRepository assignmentRepository;
+    private final TaskExecutorManager executorManager;
+
+    public TaskService() {
+        this.taskRepository = new TaskRepository();
+        this.projectRepository = new ProjectRepository();
+        this.userRepository = new UserRepository();
+        this.assignmentRepository = new AssignmentRepository();
+        this.executorManager = TaskExecutorManager.getInstance();
+    }
+
+    public TaskService(TaskRepository taskRepository, ProjectRepository projectRepository,
+                        UserRepository userRepository, AssignmentRepository assignmentRepository) {
+        this.taskRepository = taskRepository;
+        this.projectRepository = projectRepository;
+        this.userRepository = userRepository;
+        this.assignmentRepository = assignmentRepository;
+        this.executorManager = TaskExecutorManager.getInstance();
+    }
+
+    /**
+     * Creates a new task. Runs on the MAIN thread end-to-end: validation,
+     * save, then hands off logging/notification to the background pool.
+     */
+    public Task createTask(Long projectId, String title, String description, Long createdBy) {
+        AppLogger.info(TaskService.class, "Creating task '" + title + "' for projectId=" + projectId);
+
+        // ---- Validation: empty values blocked ----
+        ValidationUtil.requireNonNull(projectId, "Project ID");
+        ValidationUtil.requireNonBlank(title, "Task title");
+        ValidationUtil.requireNonNull(createdBy, "Creator user ID");
+
+        projectRepository.findById(projectId)
+                .orElseThrow(() -> new ResourceNotFoundException("Project not found: " + projectId));
+        userRepository.findById(createdBy)
+                .orElseThrow(() -> new ResourceNotFoundException("Creator user not found: " + createdBy));
+
+        // ---- Main thread: save task ----
+        Task task = new Task(projectId, title.trim(), description == null ? "" : description.trim(), createdBy);
+        Task saved = taskRepository.save(task);
+
+        // ---- Background thread: activity log (no assignee yet, so no notification) ----
+        submitBackgroundJob(saved.getId(), projectId, null, createdBy,
+                "TASK_CREATED",
+                "Task \"" + saved.getTitle() + "\" was created",
+                null);
+
+        AppLogger.info(TaskService.class, "Task created successfully: id=" + saved.getId());
+        return saved;
+    }
+
+    /**
+     * Assigns a task to a user. This is the workflow explicitly called out
+     * in the requirements:
+     *   Main thread:        save the assignment
+     *   Background thread:  generate notification + activity log
+     */
+    public Task assignTask(Long taskId, Long userId, Long assignedByUserId) {
+        AppLogger.info(TaskService.class, "Assigning taskId=" + taskId + " to userId=" + userId);
+
+        ValidationUtil.requireNonNull(taskId, "Task ID");
+        ValidationUtil.requireNonNull(userId, "User ID");
+        ValidationUtil.requireNonNull(assignedByUserId, "Assigning user ID");
+
+        Task task = taskRepository.findById(taskId)
+                .orElseThrow(() -> new ResourceNotFoundException("Task not found: " + taskId));
+
+        userRepository.findById(userId)
+                .orElseThrow(() -> new ResourceNotFoundException("User not found: " + userId));
+
+        // Business rule: the assignee must actually be a member of the project
+        // (or its owner) - you can't assign work to someone outside the team.
+        boolean isMember = projectRepository.isMember(task.getProjectId(), userId);
+        if (!isMember) {
+            throw new ValidationException("User " + userId + " is not a member of this project");
+        }
+
+        // ---- Main thread: save the assignment ----
+        taskRepository.updateAssignee(taskId, userId);
+        assignmentRepository.save(new Assignment(taskId, userId, assignedByUserId));
+        task.setAssignedTo(userId);
+
+        // ---- Background thread: notification + activity log ----
+        submitBackgroundJob(taskId, task.getProjectId(), userId, assignedByUserId,
+                "ASSIGNMENT_UPDATED",
+                "Task \"" + task.getTitle() + "\" was assigned to user " + userId,
+                "You have been assigned to task: " + task.getTitle());
+
+        AppLogger.info(TaskService.class, "Task assignment saved: taskId=" + taskId);
+        return task;
+    }
+
+    /**
+     * Updates a task's status, enforcing the required workflow rules:
+     *   - Only the assigned user may update the task's status.
+     *   - COMPLETED cannot move directly back to TO_DO.
+     *   - Empty/invalid status values are rejected.
+     */
+    public Task updateStatus(Long taskId, String newStatusRaw, Long requestingUserId) {
+        AppLogger.info(TaskService.class,
+                "Updating status of taskId=" + taskId + " to '" + newStatusRaw + "' by userId=" + requestingUserId);
+
+        ValidationUtil.requireNonNull(taskId, "Task ID");
+        ValidationUtil.requireNonBlank(newStatusRaw, "Status");
+        ValidationUtil.requireNonNull(requestingUserId, "Requesting user ID");
+
+        Task task = taskRepository.findById(taskId)
+                .orElseThrow(() -> new ResourceNotFoundException("Task not found: " + taskId));
+
+        // ---- Rule: assigned users only can update ----
+        if (task.getAssignedTo() == null || !task.getAssignedTo().equals(requestingUserId)) {
+            throw new UnauthorizedActionException(
+                    "Only the user assigned to this task can update its status");
+        }
+
+        TaskStatus newStatus = TaskStatus.fromString(newStatusRaw);
+        TaskStatus currentStatus = task.getStatus();
+
+        validateStatusTransition(currentStatus, newStatus);
+
+        // ---- Main thread: save the new status ----
+        taskRepository.updateStatus(taskId, newStatus);
+        task.setStatus(newStatus);
+
+        // ---- Background thread: activity log entry ----
+        submitBackgroundJob(taskId, task.getProjectId(), task.getAssignedTo(), requestingUserId,
+                "STATUS_CHANGED",
+                "Task \"" + task.getTitle() + "\" moved from " + currentStatus.displayName()
+                        + " to " + newStatus.displayName(),
+                "Your task \"" + task.getTitle() + "\" status changed to " + newStatus.displayName());
+
+        AppLogger.info(TaskService.class, "Status updated successfully for taskId=" + taskId);
+        return task;
+    }
+
+    /**
+     * Centralized status-transition rule. Kept as its own method so the
+     * rule is easy to find, easy to unit test, and easy to explain in an
+     * interview: "Completed cannot directly move back to To Do."
+     */
+    private void validateStatusTransition(TaskStatus from, TaskStatus to) {
+        if (from == TaskStatus.COMPLETED && to == TaskStatus.TO_DO) {
+            throw new ValidationException(
+                    "Invalid transition: a Completed task cannot move directly back to To Do");
+        }
+    }
+
+    public Task getTask(Long taskId) {
+        return taskRepository.findById(taskId)
+                .orElseThrow(() -> new ResourceNotFoundException("Task not found: " + taskId));
+    }
+
+    public List<Task> getTasksForProject(Long projectId) {
+        return taskRepository.findByProjectId(projectId);
+    }
+
+    public List<Task> getTasksForUser(Long userId) {
+        return taskRepository.findByAssignedUser(userId);
+    }
+
+    public List<Assignment> getAssignmentHistory(Long taskId) {
+        return assignmentRepository.findByTaskId(taskId);
+    }
+
+    /**
+     * Hands work off to the fixed thread pool. This is the single place
+     * where TaskService talks to the concurrency layer, keeping that
+     * coupling in one obvious spot.
+     */
+    private void submitBackgroundJob(Long taskId, Long projectId, Long affectedUserId, Long actingUserId,
+                                      String actionType, String logMessage, String notificationMessage) {
+        NotificationTask job = new NotificationTask(
+                taskId, projectId, affectedUserId, actingUserId, actionType, logMessage, notificationMessage);
+        executorManager.submit(job);
+    }
+}

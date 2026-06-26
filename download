@@ -1,0 +1,77 @@
+package com.devtask;
+
+import com.devtask.concurrency.TaskExecutorManager;
+import com.devtask.controller.CorsFilter;
+import com.devtask.controller.ProjectController;
+import com.devtask.controller.ReportController;
+import com.devtask.controller.StaticFileController;
+import com.devtask.controller.TaskController;
+import com.devtask.controller.UserController;
+import com.devtask.util.AppLogger;
+import com.sun.net.httpserver.HttpServer;
+
+import java.io.IOException;
+import java.net.InetSocketAddress;
+
+/**
+ * Application entry point.
+ *
+ * Wires together the layered architecture:
+ *   Presentation Layer (controllers, this class's routing)
+ *        |
+ *   Service Layer (business rules, concurrency hand-off)
+ *        |
+ *   Repository Layer (JDBC)
+ *        |
+ *   Database (MySQL)
+ *
+ * Uses the JDK's built-in com.sun.net.httpserver.HttpServer so the whole
+ * project builds and runs with zero external web-framework dependencies -
+ * only the MySQL JDBC driver is required on the classpath. This keeps the
+ * project easy to set up and easy to explain end-to-end in an interview.
+ */
+public class Main {
+
+    private static final int PORT = 8080;
+    private static final String FRONTEND_DIR = "frontend";
+
+    public static void main(String[] args) throws IOException {
+        AppLogger.info(Main.class, "Starting Developer Task Management Platform...");
+
+        HttpServer server = HttpServer.create(new InetSocketAddress(PORT), 0);
+
+        // API routes (presentation layer entry points), each with CORS
+        // support so the JS frontend can call them via fetch().
+        server.createContext("/api/users", new UserController()).getFilters().add(new CorsFilter());
+        server.createContext("/api/projects", new ProjectController()).getFilters().add(new CorsFilter());
+        server.createContext("/api/tasks", new TaskController()).getFilters().add(new CorsFilter());
+        server.createContext("/api/reports", new ReportController()).getFilters().add(new CorsFilter());
+
+        // Static frontend (HTML/CSS/JS)
+        server.createContext("/", new StaticFileController(FRONTEND_DIR));
+
+        // Bounded thread pool for handling HTTP connections themselves.
+        // (Separate from TaskExecutorManager's pool, which is only for
+        // the background notification/activity-log jobs.)
+        server.setExecutor(java.util.concurrent.Executors.newFixedThreadPool(8));
+        server.start();
+
+        AppLogger.info(Main.class, "Server started on http://localhost:" + PORT);
+        AppLogger.info(Main.class, "Open http://localhost:" + PORT + " in your browser to use the app");
+
+        // ---------------------------------------------------------------
+        // CRITICAL: register a shutdown hook so the background
+        // ExecutorService (used for notifications + activity logs) is
+        // shut down gracefully when the application stops (Ctrl+C, kill,
+        // or normal JVM exit). Without this, the JVM could exit while
+        // background jobs are mid-write, or - in a non-daemon-thread setup -
+        // hang forever waiting on the pool.
+        // ---------------------------------------------------------------
+        Runtime.getRuntime().addShutdownHook(new Thread(() -> {
+            AppLogger.info(Main.class, "Shutdown signal received. Stopping server...");
+            server.stop(2);
+            TaskExecutorManager.getInstance().shutdown();
+            AppLogger.info(Main.class, "Application stopped cleanly.");
+        }, "shutdown-hook"));
+    }
+}

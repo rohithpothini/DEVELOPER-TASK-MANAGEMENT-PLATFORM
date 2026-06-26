@@ -1,0 +1,146 @@
+package com.devtask.service;
+
+import com.devtask.exception.ResourceNotFoundException;
+import com.devtask.exception.ValidationException;
+import com.devtask.model.Project;
+import com.devtask.model.Task;
+import com.devtask.model.TaskStatus;
+import com.devtask.model.User;
+import com.devtask.repository.ProjectRepository;
+import com.devtask.repository.TaskRepository;
+import com.devtask.repository.UserRepository;
+import com.devtask.util.AppLogger;
+import com.devtask.util.ValidationUtil;
+
+import java.util.HashMap;
+import java.util.List;
+import java.util.Map;
+
+/**
+ * Service layer for project management: create, edit, assign members,
+ * and build the project dashboard (tasks grouped by status + member list).
+ */
+public class ProjectService {
+
+    private final ProjectRepository projectRepository;
+    private final UserRepository userRepository;
+    private final TaskRepository taskRepository;
+
+    public ProjectService() {
+        this.projectRepository = new ProjectRepository();
+        this.userRepository = new UserRepository();
+        this.taskRepository = new TaskRepository();
+    }
+
+    public ProjectService(ProjectRepository projectRepository, UserRepository userRepository,
+                           TaskRepository taskRepository) {
+        this.projectRepository = projectRepository;
+        this.userRepository = userRepository;
+        this.taskRepository = taskRepository;
+    }
+
+    public Project createProject(String name, String description, Long ownerId) {
+        AppLogger.info(ProjectService.class, "Creating project: " + name);
+
+        ValidationUtil.requireNonBlank(name, "Project name");
+        ValidationUtil.requireNonNull(ownerId, "Owner ID");
+
+        userRepository.findById(ownerId)
+                .orElseThrow(() -> new ResourceNotFoundException("Owner user not found: " + ownerId));
+
+        Project project = new Project(name.trim(), description == null ? "" : description.trim(), ownerId);
+        Project saved = projectRepository.save(project);
+
+        AppLogger.info(ProjectService.class, "Project created: id=" + saved.getId());
+        return saved;
+    }
+
+    public Project editProject(Long projectId, String newName, String newDescription, Long requestingUserId) {
+        AppLogger.info(ProjectService.class, "Editing project id=" + projectId);
+
+        ValidationUtil.requireNonNull(projectId, "Project ID");
+        ValidationUtil.requireNonBlank(newName, "Project name");
+
+        Project project = projectRepository.findById(projectId)
+                .orElseThrow(() -> new ResourceNotFoundException("Project not found: " + projectId));
+
+        if (!project.getOwnerId().equals(requestingUserId)) {
+            throw new com.devtask.exception.UnauthorizedActionException(
+                    "Only the project owner can edit this project");
+        }
+
+        project.setName(newName.trim());
+        project.setDescription(newDescription == null ? "" : newDescription.trim());
+        projectRepository.update(project);
+
+        AppLogger.info(ProjectService.class, "Project updated: id=" + projectId);
+        return project;
+    }
+
+    public void assignMember(Long projectId, Long userId, Long requestingUserId) {
+        AppLogger.info(ProjectService.class,
+                "Assigning userId=" + userId + " to projectId=" + projectId);
+
+        ValidationUtil.requireNonNull(projectId, "Project ID");
+        ValidationUtil.requireNonNull(userId, "User ID");
+
+        Project project = projectRepository.findById(projectId)
+                .orElseThrow(() -> new ResourceNotFoundException("Project not found: " + projectId));
+
+        if (!project.getOwnerId().equals(requestingUserId)) {
+            throw new com.devtask.exception.UnauthorizedActionException(
+                    "Only the project owner can add members");
+        }
+
+        userRepository.findById(userId)
+                .orElseThrow(() -> new ResourceNotFoundException("User not found: " + userId));
+
+        projectRepository.addMember(projectId, userId);
+        AppLogger.info(ProjectService.class, "Member added successfully");
+    }
+
+    public Project getProject(Long projectId) {
+        return projectRepository.findById(projectId)
+                .orElseThrow(() -> new ResourceNotFoundException("Project not found: " + projectId));
+    }
+
+    public List<Project> getProjectsForUser(Long userId) {
+        return projectRepository.findByMemberUserId(userId);
+    }
+
+    /**
+     * Builds the project dashboard: project details, member list, and tasks
+     * grouped by status. This aggregates data from three repositories,
+     * which is exactly the kind of orchestration that belongs in the
+     * service layer rather than in any single repository.
+     */
+    public Map<String, Object> getProjectDashboard(Long projectId) {
+        Project project = projectRepository.findById(projectId)
+                .orElseThrow(() -> new ResourceNotFoundException("Project not found: " + projectId));
+
+        List<Long> memberIds = projectRepository.findMemberIds(projectId);
+        List<User> members = userRepository.findByIds(memberIds).stream()
+                .map(User::withoutSensitiveData)
+                .toList();
+
+        List<Task> allTasks = taskRepository.findByProjectId(projectId);
+
+        Map<String, List<Task>> byStatus = new HashMap<>();
+        for (TaskStatus status : TaskStatus.values()) {
+            byStatus.put(status.name(), allTasks.stream()
+                    .filter(t -> t.getStatus() == status)
+                    .toList());
+        }
+
+        Map<String, Object> dashboard = new HashMap<>();
+        dashboard.put("project", project);
+        dashboard.put("members", members);
+        dashboard.put("tasksByStatus", byStatus);
+        dashboard.put("totalTasks", allTasks.size());
+        return dashboard;
+    }
+
+    public boolean isProjectMember(Long projectId, Long userId) {
+        return projectRepository.isMember(projectId, userId);
+    }
+}
